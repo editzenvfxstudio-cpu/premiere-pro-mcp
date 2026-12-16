@@ -36,14 +36,16 @@ Control **Adobe Premiere Pro (2020–2026+)** on macOS and Windows using an **MC
   - `index.js` — MCP stdio server + WebSocket bridge (`ws://127.0.0.1:8088`) exposing:
     - `verify_premiere_connection` — Verify Premiere Pro CEP connection, version, active project & sequence
     - `get_project_context` — Snapshot sequences, tracks, clips, effects, and root bins
-    - `capture_sequence_frames` — Render Program Monitor frames (JPEG/PNG) at timestamps or ranges as inline MCP images
-    - `extract_sequence_audio` — Export WAV/MP3 audio slices via Premiere's built-in presets with pure-Node Peak/RMS/Clipping/Dead-Air analysis & optional inline MCP audio
-    - `get_sequence_captions_and_text` — Decode Essential Graphics `Source Text` strings, fonts, and timecodes directly from `.prproj` XML (no FCP XML modal popups) plus sequence markers
-    - `analyze_youtube_retention` — YouTube Strategist audit (0–30s hook breakdown, minute-by-minute cuts/min, dead zones, CTA placement, caption coverage, BGM pacing)
+    - `audit_sequence_technical` — One-call technical QC audit (specs, trailing audio/black tails, coverage gaps, disabled dropouts, Master limiter, high gain, BGM overlaps, A/V sync offsets, and offline/UNC media)
+    - `capture_sequence_frames` — Render Program Monitor frames (JPEG/PNG, up to 24 per call) at timestamps or ranges as inline MCP images with black-frame detection
+    - `extract_sequence_audio` — Export WAV/MP3 audio slices (or full sequence) via Premiere's built-in presets with pure-Node ITU-R BS.1770-4 LUFS, Peak/RMS, `-1.0 dBFS` ceiling breach, L/R balance, minute energy, and dead-air analysis
+    - `get_sequence_captions_and_text` — Decode Essential Graphics `Source Text` strings, fonts, timecodes, enabled/disabled state, and full minute-by-minute readable story transcript directly from `.prproj` XML (no FCP XML modal popups) plus sequence markers
+    - `analyze_youtube_retention` — YouTube Strategist audit (0–30s hook breakdown, minute-by-minute cuts/min, dead zones, long base holds, lowest-pacing minutes, CTA placement, caption coverage %, and BGM pacing)
     - `youtube_packaging_context` — Store/read Title, Thumbnail image (returned inline), Target Audience, Video Goal, and Strategist Notes alongside the project
     - `execute_script` — Run arbitrary Premiere ES3 ExtendScript & QE DOM (`qe.*`) code
-  - `lib/prproj-captions.js` — `.prproj` gzipped XML & binary `Source Text` decoder
-  - `lib/wav-analyzer.js` — Pure Node.js PCM WAV loudness, clipping, and dead-air analyzer
+  - `lib/prproj-captions.js` — `.prproj` gzipped XML, binary `Source Text` decoder, and full-sequence transcript builder
+  - `lib/prproj-audit.js` — `.prproj` XML Master track limiter and A/V sync `InPoint` auditor
+  - `lib/wav-analyzer.js` — Pure Node.js PCM WAV BS.1770-4 LUFS, channel balance, ceiling breach, and dead-air analyzer
 - `cep-extension/`
   - `CSXS/manifest.xml` — CEP 9–12 compatible manifest (`PPRO [13.0,99.9]`, `--enable-nodejs`, `--mixed-context`)
   - `.debug` — Chrome DevTools remote debugging on port `8089`
