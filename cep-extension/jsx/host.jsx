@@ -352,7 +352,11 @@ function __antigravityRunScript(encodedCode, actionName, useUndoGroup, enableQE)
 
     if (enableQE) {
       try {
-        if (typeof app !== "undefined" && typeof app.enableQE === "function") {
+        if (
+          typeof qe === "undefined" &&
+          typeof app !== "undefined" &&
+          typeof app.enableQE === "function"
+        ) {
           app.enableQE();
         }
       } catch (_qeErr) {}
