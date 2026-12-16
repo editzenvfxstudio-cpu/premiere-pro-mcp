@@ -16,7 +16,10 @@
           <span id="status-label" class="status-label">Disconnected</span>
         </div>
       </div>
-      <button id="btn-connect" class="btn btn-primary" type="button">Connect</button>
+      <div class="header-actions">
+        <button id="btn-reload" class="btn btn-ghost" type="button" title="Reload panel if ExtendScript bridge is wedged">Reload</button>
+        <button id="btn-connect" class="btn btn-primary" type="button">Connect</button>
+      </div>
     </header>
 
     <section class="controls-bar">
@@ -32,6 +35,11 @@
 
       <button id="btn-clear" class="btn btn-ghost" type="button">Clear Log</button>
     </section>
+
+    <div id="activity-bar" class="activity-bar idle">
+      <span id="activity-text">Idle</span>
+      <span id="queue-badge" class="queue-badge">Queue: 0</span>
+    </div>
 
     <section class="log-section">
       <div class="log-header">
