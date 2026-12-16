@@ -38,9 +38,9 @@ Control **Adobe Premiere Pro (2020–2026+)** on macOS and Windows using an **MC
     - `get_project_context` — Snapshot sequences, tracks, clips, effects, and root bins
     - `audit_sequence_technical` — One-call technical QC audit (specs, trailing audio/black tails, coverage gaps, disabled dropouts, Master limiter, high gain, BGM overlaps, A/V sync offsets, and offline/UNC media)
     - `capture_sequence_frames` — Render Program Monitor frames (JPEG/PNG, up to 24 per call) at timestamps or ranges as inline MCP images with black-frame detection
-    - `extract_sequence_audio` — Export WAV/MP3 audio slices (or full sequence) via Premiere's built-in presets with pure-Node ITU-R BS.1770-4 LUFS, Peak/RMS, `-1.0 dBFS` ceiling breach, L/R balance, minute energy, and dead-air analysis
-    - `get_sequence_captions_and_text` — Decode Essential Graphics `Source Text` strings, fonts, timecodes, enabled/disabled state, and full minute-by-minute readable story transcript directly from `.prproj` XML (no FCP XML modal popups) plus sequence markers
-    - `analyze_youtube_retention` — YouTube Strategist audit (0–30s hook breakdown, minute-by-minute cuts/min, dead zones, long base holds, lowest-pacing minutes, CTA placement, caption coverage %, and BGM pacing)
+    - `extract_sequence_audio` — Export WAV/MP3 audio slices via Premiere's built-in presets with pure-Node Peak/RMS/Clipping/Dead-Air analysis & optional inline MCP audio
+    - `get_sequence_captions_and_text` — Decode Essential Graphics `Source Text` strings, fonts, and timecodes directly from `.prproj` XML (no FCP XML modal popups) plus sequence markers
+    - `analyze_youtube_retention` — YouTube Strategist audit (0–30s hook breakdown, minute-by-minute cuts/min, dead zones, pattern-interrupt density, CTA placement, caption coverage, BGM pacing)
     - `youtube_packaging_context` — Store/read Title, Thumbnail image (returned inline), Target Audience, Video Goal, and Strategist Notes alongside the project
     - `execute_script` — Run arbitrary Premiere ES3 ExtendScript & QE DOM (`qe.*`) code
   - `lib/prproj-captions.js` — `.prproj` gzipped XML, binary `Source Text` decoder, and full-sequence transcript builder
@@ -117,5 +117,8 @@ Add the following entry to `~/.gemini/config/mcp_config.json` (replace the path 
   - Confirm port `8088` is not blocked or in use by another process.
 - **Debugging the CEP Panel UI**:
   - Open `http://localhost:8089` in Chrome/Edge while the panel is open in Premiere Pro (configured via `.debug`).
+- **`ExtendScript execution timed out` / Bridge busy**:
+  - All ExtendScript execution is queued strictly FIFO (single-flight) on both the MCP server and CEP panel so parallel tool calls cannot wedge `evalScript`.
+  - Check Premiere Pro for any open modal dialog (Save, Export, Missing Media, Preferences) blocking the main thread, or click **Reload** in the **Antigravity Premiere Bridge** panel header to reset the panel without restarting Premiere.
 - **`JSON.stringify` or ES3 syntax errors**:
   - Premiere Pro ExtendScript uses **ES3** only: always use `var`, `function() {}`, and `for (var i = 0; ...)`—never `let`, `const`, or arrow functions.
