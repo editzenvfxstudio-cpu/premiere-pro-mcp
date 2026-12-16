@@ -47,17 +47,22 @@ export function decodePremiereSourceText(base64Value) {
           }
         }
       }
-      searchFrom = mIdx + 4;
+      searchFrom = mIdx + 1;
     }
   } catch {
     // Fall through to heuristic fallback
   }
 
-  // Fallback heuristic: extract longest readable UTF-8 text run after font name
+  // Fallback heuristic: find font name (PostScript style) and take clean text after it
   const utf8 = buf.toString("utf8");
-  const runs = (utf8.match(/[\x20-\x7E\u00A0-\uFFFF]{2,}/g) || []).filter(
-    (r) => !/^D3/.test(r) && !/[^\w\s.,!?'"’“”\-:;()/+%#@$&*]/.test(r)
-  );
+  const noise = /^(?:D3.*|d!VBB|N5C|A\s*!!|!!|A)$/;
+  const runs = (utf8.match(/[\x20-\x7E\u00A0-\uFFFF]{2,}/g) || [])
+    .map((r) => r.trim())
+    .filter((r) => r && !noise.test(r) && !/[^\w\s.,!?'"’“”\-:;()/+%#@$&*]/.test(r));
+  const fontIdx = runs.findIndex((r) => /^[A-Za-z0-9]+-[A-Za-z]+$/.test(r));
+  if (fontIdx >= 0 && fontIdx + 1 < runs.length) {
+    return { font: runs[fontIdx], text: runs.slice(fontIdx + 1).join(" ").trim() };
+  }
   if (runs.length >= 2) {
     return { font: runs[0], text: runs.slice(1).join(" ").trim() };
   }
@@ -155,6 +160,58 @@ function readIndexedObject(xml, entry) {
 }
 
 /**
+ * Build a minute-by-minute readable transcript summary across ALL items (even when `items` is capped).
+ */
+function buildTranscriptSummary(allItems, fps = 60, bucketSeconds = 60) {
+  if (!allItems || allItems.length === 0) {
+    return { transcriptByMinute: [], disabledRanges: [] };
+  }
+
+  const maxSec = Math.max(...allItems.map((i) => i.endSeconds ?? i.startSeconds ?? 0));
+  const totalBuckets = Math.max(1, Math.ceil(maxSec / bucketSeconds));
+  const buckets = [];
+  for (let b = 0; b < totalBuckets; b++) {
+    const s = b * bucketSeconds;
+    const e = Math.min((b + 1) * bucketSeconds, maxSec);
+    const inBucket = allItems.filter((i) => (i.startSeconds ?? 0) >= s && (i.startSeconds ?? 0) < (b + 1) * bucketSeconds);
+    if (inBucket.length === 0) continue;
+    const enabledWords = inBucket.filter((i) => i.enabled).map((i) => i.text).filter(Boolean);
+    const disabledWords = inBucket.filter((i) => !i.enabled).map((i) => i.text).filter(Boolean);
+    buckets.push({
+      minute: b + 1,
+      rangeTC: `${formatTimecode(s, fps)} - ${formatTimecode(e, fps)}`,
+      enabledClipCount: inBucket.filter((i) => i.enabled).length,
+      disabledClipCount: inBucket.filter((i) => !i.enabled).length,
+      enabledText: enabledWords.join(" ").replace(/\s+/g, " ").trim(),
+      disabledText: disabledWords.join(" ").replace(/\s+/g, " ").trim(),
+    });
+  }
+
+  // Merge contiguous disabled spans (> 3s tolerance) for quick inspection
+  const disabledItems = allItems.filter((i) => !i.enabled && i.startSeconds !== null && i.endSeconds !== null);
+  const disabledRanges = [];
+  for (const item of disabledItems) {
+    const prev = disabledRanges[disabledRanges.length - 1];
+    if (prev && item.startSeconds <= prev.endSeconds + 3.0) {
+      prev.endSeconds = Math.max(prev.endSeconds, item.endSeconds);
+      prev.endTC = formatTimecode(prev.endSeconds, fps);
+      prev.clipCount += 1;
+    } else {
+      disabledRanges.push({
+        track: item.track,
+        startSeconds: item.startSeconds,
+        endSeconds: item.endSeconds,
+        startTC: formatTimecode(item.startSeconds, fps),
+        endTC: formatTimecode(item.endSeconds, fps),
+        clipCount: 1,
+      });
+    }
+  }
+
+  return { transcriptByMinute: buckets, disabledRanges };
+}
+
+/**
  * Parse Essential Graphics `Source Text` items from a `.prproj` file for a specific sequence GUID.
  */
 export function extractSequenceTextFromPrproj({
@@ -162,7 +219,8 @@ export function extractSequenceTextFromPrproj({
   sequenceId,
   fps = 60,
   includeDisabled = true,
-  limit = 1000,
+  includeItems = true,
+  limit = 500,
   startSeconds = null,
   endSeconds = null,
 }) {
@@ -214,7 +272,15 @@ export function extractSequenceTextFromPrproj({
   }
 
   if (!videoTrackGroup) {
-    return { items: [], totalFound: 0, tracksScanned: 0 };
+    return {
+      items: [],
+      totalFound: 0,
+      enabledTotal: 0,
+      disabledTotal: 0,
+      tracksScanned: 0,
+      transcriptByMinute: [],
+      disabledRanges: [],
+    };
   }
 
   const trackEntries = [
@@ -224,8 +290,7 @@ export function extractSequenceTextFromPrproj({
     uid: m[2],
   }));
 
-  const items = [];
-  let totalFound = 0;
+  const allItems = [];
 
   for (const trackEntry of trackEntries) {
     const trackObj = readIndexedObject(xml, index.byUid.get(trackEntry.uid));
@@ -240,7 +305,9 @@ export function extractSequenceTextFromPrproj({
       const itemObj = readIndexedObject(xml, index.byId.get(itemId));
       if (!itemObj) continue;
 
-      const disabled = /<IsMuted>true<\/IsMuted>/i.test(itemObj.xml);
+      const disabled =
+        /<IsMuted>true<\/IsMuted>/i.test(itemObj.xml) ||
+        /<Disabled>true<\/Disabled>/i.test(itemObj.xml);
       if (!includeDisabled && disabled) continue;
 
       const startMatch = itemObj.xml.match(/<Start>(-?\d+)<\/Start>/);
@@ -288,33 +355,37 @@ export function extractSequenceTextFromPrproj({
           if (!b64) continue;
 
           const decoded = decodePremiereSourceText(b64);
-          totalFound += 1;
-
-          if (items.length < limit) {
-            items.push({
-              track: trackLabel,
-              startSeconds: startSec !== null ? Math.round(startSec * 1000) / 1000 : null,
-              endSeconds: endSec !== null ? Math.round(endSec * 1000) / 1000 : null,
-              durationSeconds:
-                startSec !== null && endSec !== null
-                  ? Math.round((endSec - startSec) * 1000) / 1000
-                  : null,
-              startTC: startSec !== null ? formatTimecode(startSec, fps) : null,
-              endTC: endSec !== null ? formatTimecode(endSec, fps) : null,
-              enabled: !disabled,
-              font: decoded.font,
-              text: decoded.text,
-            });
-          }
+          allItems.push({
+            track: trackLabel,
+            startSeconds: startSec !== null ? Math.round(startSec * 1000) / 1000 : null,
+            endSeconds: endSec !== null ? Math.round(endSec * 1000) / 1000 : null,
+            durationSeconds:
+              startSec !== null && endSec !== null
+                ? Math.round((endSec - startSec) * 1000) / 1000
+                : null,
+            startTC: startSec !== null ? formatTimecode(startSec, fps) : null,
+            endTC: endSec !== null ? formatTimecode(endSec, fps) : null,
+            enabled: !disabled,
+            font: decoded.font,
+            text: decoded.text,
+          });
         }
       }
     }
   }
 
-  items.sort((a, b) => (a.startSeconds ?? 0) - (b.startSeconds ?? 0));
+  allItems.sort((a, b) => (a.startSeconds ?? 0) - (b.startSeconds ?? 0));
+  const enabledTotal = allItems.filter((i) => i.enabled).length;
+  const disabledTotal = allItems.length - enabledTotal;
+  const { transcriptByMinute, disabledRanges } = buildTranscriptSummary(allItems, fps, 60);
+
   return {
-    items,
-    totalFound,
+    items: includeItems ? allItems.slice(0, limit) : [],
+    totalFound: allItems.length,
+    enabledTotal,
+    disabledTotal,
     tracksScanned: trackEntries.length,
+    transcriptByMinute,
+    disabledRanges,
   };
 }
