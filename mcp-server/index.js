@@ -12,22 +12,104 @@ import { analyzeWavFile } from "./lib/wav-analyzer.js";
 
 const WS_HOST = "127.0.0.1";
 const WS_PORT = Number.parseInt(process.env.PREMIERE_MCP_PORT || "8088", 10);
+const WS_HEARTBEAT_INTERVAL_MS = 15000;
+const PROBE_TIMEOUT_MS = 2000;
 const TICKS_PER_SECOND = 254016000000;
 const MAX_INLINE_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB safety cap for base64 MCP audio blocks
 
 /** @type {WebSocket | null} */
 let activeSocket = null;
+/** @type {WebSocketServer | null} */
+let wssServer = null;
+let wsServerError = null;
 let clientInfo = {
   connectedAt: null,
   hostVersion: null,
   panelVersion: null,
 };
 
-/** @type {Map<string, { resolve: Function, reject: Function, timer: NodeJS.Timeout, actionName: string }>} */
-const pendingRequests = new Map();
+/**
+ * FIFO queue + single in-flight slot so Premiere Pro's single-threaded ExtendScript
+ * engine never receives concurrent `evalScript` calls.
+ */
+const scriptQueue = [];
+/** @type {{ id: string, payload: object, resolve: Function, reject: Function, timer: NodeJS.Timeout | null, actionName: string, timeoutMs: number, socket: WebSocket | null } | null} */
+let inFlightRequest = null;
+
+/** @type {Map<string, { resolve: Function, timer: NodeJS.Timeout }>} */
+const pendingProbes = new Map();
 
 function log(...args) {
   console.error("[premiere-mcp]", ...args);
+}
+
+function rejectQueuedAndInFlight(reason) {
+  if (inFlightRequest) {
+    if (inFlightRequest.timer) clearTimeout(inFlightRequest.timer);
+    const req = inFlightRequest;
+    inFlightRequest = null;
+    req.reject(new Error(`${reason} while running "${req.actionName}".`));
+  }
+  while (scriptQueue.length > 0) {
+    const queued = scriptQueue.shift();
+    queued.reject(new Error(`${reason} while "${queued.actionName}" was queued.`));
+  }
+  for (const [id, probe] of pendingProbes.entries()) {
+    clearTimeout(probe.timer);
+    pendingProbes.delete(id);
+    probe.resolve(null);
+  }
+}
+
+function pumpScriptQueue() {
+  if (inFlightRequest || scriptQueue.length === 0) {
+    return;
+  }
+
+  if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+    rejectQueuedAndInFlight("Premiere Pro CEP panel is not connected");
+    return;
+  }
+
+  const job = scriptQueue.shift();
+  const sock = activeSocket;
+  inFlightRequest = { ...job, socket: sock, timer: null };
+
+  // Start execution timeout only once this job actually leaves the queue
+  inFlightRequest.timer = setTimeout(() => {
+    if (!inFlightRequest || inFlightRequest.id !== job.id) {
+      return;
+    }
+    const timedOut = inFlightRequest;
+    inFlightRequest = null;
+
+    if (sock && sock.readyState === WebSocket.OPEN) {
+      try {
+        sock.send(JSON.stringify({ type: "cancel", id: job.id }));
+      } catch {
+        // Ignore cancel send error
+      }
+    }
+
+    timedOut.reject(
+      new Error(
+        `ExtendScript execution timed out after ${job.timeoutMs}ms for action "${job.actionName}".`
+      )
+    );
+
+    // Next item (if any) will wait safely inside CEP's single-flight queue until host is free
+    pumpScriptQueue();
+  }, job.timeoutMs);
+
+  try {
+    sock.send(JSON.stringify(job.payload));
+  } catch (err) {
+    const failed = inFlightRequest;
+    inFlightRequest = null;
+    if (failed?.timer) clearTimeout(failed.timer);
+    failed.reject(new Error(`Failed to send script to CEP panel: ${err.message}`));
+    pumpScriptQueue();
+  }
 }
 
 /**
@@ -35,18 +117,47 @@ function log(...args) {
  */
 function startWebSocketServer() {
   const wss = new WebSocketServer({ host: WS_HOST, port: WS_PORT });
+  wssServer = wss;
 
   wss.on("listening", () => {
+    wsServerError = null;
     log(`WebSocket bridge listening on ws://${WS_HOST}:${WS_PORT}`);
   });
 
   wss.on("error", (err) => {
+    wsServerError = err.message;
     log(`WebSocket server error:`, err.message);
+  });
+
+  const heartbeatInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      if (client.isAlive === false) {
+        log("Terminating unresponsive CEP socket after missed heartbeat");
+        client.terminate();
+        continue;
+      }
+      client.isAlive = false;
+      try {
+        client.ping();
+      } catch {
+        // Ignore ping errors on closing sockets
+      }
+    }
+  }, WS_HEARTBEAT_INTERVAL_MS);
+  heartbeatInterval.unref?.();
+
+  wss.on("close", () => {
+    clearInterval(heartbeatInterval);
   });
 
   wss.on("connection", (ws, req) => {
     const remote = req.socket?.remoteAddress || "unknown";
     log(`CEP panel connected from ${remote}`);
+
+    ws.isAlive = true;
+    ws.on("pong", () => {
+      ws.isAlive = true;
+    });
 
     if (activeSocket && activeSocket !== ws && activeSocket.readyState === WebSocket.OPEN) {
       log("Replacing previous CEP panel connection");
@@ -65,6 +176,7 @@ function startWebSocketServer() {
     };
 
     ws.on("message", (raw) => {
+      ws.isAlive = true;
       let msg;
       try {
         msg = JSON.parse(raw.toString("utf8"));
@@ -76,7 +188,7 @@ function startWebSocketServer() {
       if (msg.type === "hello") {
         clientInfo.hostVersion = msg.hostVersion || null;
         clientInfo.panelVersion = msg.panelVersion || null;
-        log(`CEP hello received (PPRO: ${clientInfo.hostVersion || "unknown"})`);
+        log(`CEP hello received (PPRO: ${clientInfo.hostVersion || "unknown"}, panel: ${clientInfo.panelVersion || "unknown"})`);
         return;
       }
 
@@ -87,26 +199,31 @@ function startWebSocketServer() {
         return;
       }
 
-      if (msg.id && pendingRequests.has(msg.id)) {
-        const pending = pendingRequests.get(msg.id);
-        pendingRequests.delete(msg.id);
-        clearTimeout(pending.timer);
-        pending.resolve(msg);
+      if (msg.type === "probe_result" && msg.id && pendingProbes.has(msg.id)) {
+        const probe = pendingProbes.get(msg.id);
+        pendingProbes.delete(msg.id);
+        clearTimeout(probe.timer);
+        probe.resolve(msg);
+        return;
+      }
+
+      if (msg.id && inFlightRequest && inFlightRequest.id === msg.id) {
+        const current = inFlightRequest;
+        inFlightRequest = null;
+        if (current.timer) clearTimeout(current.timer);
+        current.resolve(msg);
+        pumpScriptQueue();
       }
     });
 
     ws.on("close", (code, reason) => {
       log(`CEP panel disconnected (code=${code}, reason=${reason?.toString() || ""})`);
-      if (activeSocket === ws) {
-        activeSocket = null;
+      // Guard against a superseded socket's late close event aborting the new socket's work
+      if (activeSocket !== ws) {
+        return;
       }
-      for (const [id, pending] of pendingRequests.entries()) {
-        clearTimeout(pending.timer);
-        pending.reject(
-          new Error(`Premiere Pro CEP panel disconnected while running "${pending.actionName}".`)
-        );
-        pendingRequests.delete(id);
-      }
+      activeSocket = null;
+      rejectQueuedAndInFlight("Premiere Pro CEP panel disconnected");
     });
 
     ws.on("error", (err) => {
@@ -118,13 +235,49 @@ function startWebSocketServer() {
 }
 
 /**
- * Send an ExtendScript payload to the connected Premiere Pro CEP panel and await JSON result.
+ * Non-blocking JS-only probe to inspect CEP panel liveness & queue/busy state
+ * without touching Premiere Pro's ExtendScript thread.
  */
-function sendExtendScript({ code, actionName = "Antigravity Script", enableQE = false, timeoutMs = 30000 }) {
+function probePanelStatus(timeoutMs = PROBE_TIMEOUT_MS) {
   if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+    return Promise.resolve(null);
+  }
+  const id = crypto.randomUUID();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (pendingProbes.has(id)) {
+        pendingProbes.delete(id);
+        resolve(null);
+      }
+    }, timeoutMs);
+    pendingProbes.set(id, { resolve, timer });
+    try {
+      activeSocket.send(JSON.stringify({ id, type: "probe" }));
+    } catch {
+      pendingProbes.delete(id);
+      clearTimeout(timer);
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Queue and run an ExtendScript payload sequentially against Premiere Pro's CEP panel.
+ */
+function sendExtendScript({
+  code,
+  actionName = "Antigravity Script",
+  enableQE = false,
+  useUndoGroup = false,
+  timeoutMs = 30000,
+}) {
+  if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+    const bindHint = wsServerError
+      ? ` WebSocket bind error on :${WS_PORT}: ${wsServerError} (check for another running premiere-pro-mcp node process).`
+      : "";
     return Promise.reject(
       new Error(
-        `Premiere Pro CEP panel is not connected to ws://${WS_HOST}:${WS_PORT}. ` +
+        `Premiere Pro CEP panel is not connected to ws://${WS_HOST}:${WS_PORT}.${bindHint} ` +
           `Open Adobe Premiere Pro, go to Window > Extensions > Antigravity Premiere Bridge, ` +
           `and verify the status indicator is green.`
       )
@@ -138,30 +291,21 @@ function sendExtendScript({ code, actionName = "Antigravity Script", enableQE = 
     code,
     actionName,
     enableQE: Boolean(enableQE),
+    useUndoGroup: Boolean(useUndoGroup),
     timeoutMs,
   };
 
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      if (pendingRequests.has(id)) {
-        pendingRequests.delete(id);
-        reject(
-          new Error(
-            `ExtendScript execution timed out after ${timeoutMs}ms for action "${actionName}".`
-          )
-        );
-      }
-    }, timeoutMs);
-
-    pendingRequests.set(id, { resolve, reject, timer, actionName });
-
-    try {
-      activeSocket.send(JSON.stringify(payload));
-    } catch (err) {
-      pendingRequests.delete(id);
-      clearTimeout(timer);
-      reject(new Error(`Failed to send script to CEP panel: ${err.message}`));
-    }
+    scriptQueue.push({
+      id,
+      payload,
+      resolve,
+      reject,
+      actionName,
+      timeoutMs,
+      enqueuedAt: Date.now(),
+    });
+    pumpScriptQueue();
   });
 }
 
@@ -248,7 +392,7 @@ function getPackagingSidecarPath(projectPath) {
 
 const server = new McpServer({
   name: "premiere-pro-mcp",
-  version: "1.2.0",
+  version: "1.2.1",
 });
 
 server.tool(
@@ -262,8 +406,10 @@ server.tool(
         {
           connected: false,
           wsEndpoint: `ws://${WS_HOST}:${WS_PORT}`,
-          message:
-            "No Premiere Pro CEP panel connected. Open Premiere Pro -> Window > Extensions > Antigravity Premiere Bridge.",
+          wsServerError,
+          message: wsServerError
+            ? `WebSocket bridge failed on ws://${WS_HOST}:${WS_PORT}: ${wsServerError}. Close any stale premiere-pro-mcp process and restart.`
+            : "No Premiere Pro CEP panel connected. Open Premiere Pro -> Window > Extensions > Antigravity Premiere Bridge.",
         },
         true
       );
@@ -289,7 +435,8 @@ server.tool(
         code: pingScript,
         actionName: "Verify Connection",
         enableQE: false,
-        timeoutMs: 10000,
+        useUndoGroup: false,
+        timeoutMs: 25000,
       });
 
       if (!response.ok) {
@@ -304,7 +451,20 @@ server.tool(
         durationMs: response.durationMs,
       });
     } catch (err) {
-      return formatToolResult({ connected: false, error: err.message }, true);
+      const probe = await probePanelStatus(PROBE_TIMEOUT_MS);
+      return formatToolResult(
+        {
+          connected: false,
+          error: err.message,
+          panelDiagnostics: probe || { panelResponsive: false },
+          hint: probe
+            ? probe.busy
+              ? `CEP panel is alive, but Premiere's ExtendScript thread is blocked by "${probe.currentAction}" (${Math.round((probe.currentElapsedMs || 0) / 1000)}s). Check Premiere Pro for an open modal dialog or click 'Reload' in the Antigravity Bridge panel.`
+              : "CEP panel JS is alive, but ExtendScript did not answer in time. Check Premiere Pro for an open modal/Save/Export dialog, or click 'Reload' in the Antigravity Bridge panel."
+            : "CEP panel did not answer JS probe — reload or reopen Window > Extensions > Antigravity Premiere Bridge.",
+        },
+        true
+      );
     }
   }
 );
@@ -421,7 +581,8 @@ server.tool(
         code: contextScript,
         actionName: "Get Project Context",
         enableQE: false,
-        timeoutMs: 20000,
+        useUndoGroup: false,
+        timeoutMs: 30000,
       });
 
       if (!response.ok) {
@@ -498,7 +659,8 @@ server.tool(
         ].join("\n"),
         actionName: "Read Sequence Duration",
         enableQE: false,
-        timeoutMs: 10000,
+        useUndoGroup: false,
+        timeoutMs: 20000,
       });
 
       if (!metaResp.ok || metaResp.result?.error) {
@@ -539,7 +701,8 @@ server.tool(
 
       const captureScript = [
         "var seq = app.project.activeSequence;",
-        "var qeSeq = qe.project.getActiveSequence();",
+        "var qeSeq = (typeof qe !== 'undefined' && qe && qe.project) ? qe.project.getActiveSequence() : null;",
+        "if (!qeSeq) return { error: 'QE active sequence unavailable. Ensure sequence is focused in Premiere Pro.' };",
         "var savedPos = seq.getPlayerPosition();",
         "var jobs = " + JSON.stringify(jobs) + ";",
         "var fmt = '" + format + "';",
@@ -558,7 +721,7 @@ server.tool(
         "  }",
         "  results.push({ seconds: job.seconds, timecode: tc, ok: Boolean(ok), expectedFile: job.expectedFile, basePath: job.basePath });",
         "}",
-        "try { seq.setPlayerPosition(savedPos.ticks); } catch (_restoreErr) {}",
+        "try { if (savedPos && savedPos.ticks) seq.setPlayerPosition(savedPos.ticks); } catch (_restoreErr) {}",
         "return results;",
       ].join("\n");
 
@@ -566,11 +729,12 @@ server.tool(
         code: captureScript,
         actionName: `Capture ${jobs.length} Sequence Frame(s)`,
         enableQE: true,
-        timeoutMs: 60000,
+        useUndoGroup: false,
+        timeoutMs: 90000,
       });
 
-      if (!capResp.ok) {
-        return formatToolResult(capResp, true);
+      if (!capResp.ok || capResp.result?.error) {
+        return formatToolResult(capResp.result || capResp, true);
       }
 
       const captured = [];
@@ -702,7 +866,8 @@ server.tool(
         ].join("\n"),
         actionName: "Inspect Audio Export Context",
         enableQE: false,
-        timeoutMs: 15000,
+        useUndoGroup: false,
+        timeoutMs: 25000,
       });
 
       if (!infoResp.ok || infoResp.result?.error) {
@@ -739,15 +904,21 @@ server.tool(
         "var seq = app.project.activeSequence;",
         "var savedIn = seq.getInPoint();",
         "var savedOut = seq.getOutPoint();",
-        "seq.setInPoint(" + clampedStart + ");",
-        "seq.setOutPoint(" + clampedEnd + ");",
-        'var res = seq.exportAsMediaDirect("' +
+        "var res = null;",
+        "try {",
+        "  seq.setInPoint(" + clampedStart + ");",
+        "  seq.setOutPoint(" + clampedEnd + ");",
+        '  res = seq.exportAsMediaDirect("' +
           escapeExtendScriptString(outPath) +
           '", "' +
           escapeExtendScriptString(presetPath) +
           '", app.encoder.ENCODE_IN_TO_OUT);',
-        "if (Number(savedIn) < 0) seq.setInPoint(-400000); else seq.setInPoint(Number(savedIn));",
-        "if (Number(savedOut) < 0) seq.setOutPoint(-400000); else seq.setOutPoint(Number(savedOut));",
+        "} finally {",
+        "  try {",
+        "    if (Number(savedIn) < 0) seq.setInPoint(-400000); else seq.setInPoint(Number(savedIn));",
+        "    if (Number(savedOut) < 0) seq.setOutPoint(-400000); else seq.setOutPoint(Number(savedOut));",
+        "  } catch (_restoreInOutErr) {}",
+        "}",
         "return { exportResult: res };",
       ].join("\n");
 
@@ -755,6 +926,7 @@ server.tool(
         code: exportScript,
         actionName: `Export ${format.toUpperCase()} Audio Slice`,
         enableQE: false,
+        useUndoGroup: false,
         timeoutMs: 300000,
       });
 
@@ -896,7 +1068,8 @@ server.tool(
         ].join("\n"),
         actionName: "Read Sequence Text Metadata",
         enableQE: false,
-        timeoutMs: 15000,
+        useUndoGroup: false,
+        timeoutMs: save_first ? 45000 : 25000,
       });
 
       if (!ctxResp.ok || ctxResp.result?.error) {
@@ -1197,7 +1370,8 @@ server.tool(
         code: retentionScript,
         actionName: "Analyze YouTube Retention & Pacing",
         enableQE: false,
-        timeoutMs: 30000,
+        useUndoGroup: false,
+        timeoutMs: 45000,
       });
 
       if (!response.ok || response.result?.error) {
@@ -1241,7 +1415,8 @@ server.tool(
           ].join("\n"),
           actionName: "Read Packaging Context Path",
           enableQE: false,
-          timeoutMs: 10000,
+          useUndoGroup: false,
+          timeoutMs: 20000,
         });
         if (resp.ok && resp.result) {
           projectPath = resp.result.projectPath;
@@ -1510,6 +1685,7 @@ server.tool(
         code: domScript,
         actionName: "Run Technical QC Audit",
         enableQE: true,
+        useUndoGroup: false,
         timeoutMs: 90000,
       });
 
@@ -1582,6 +1758,12 @@ server.tool(
       .describe(
         "Set true to call `app.enableQE()` before execution so the undocumented `qe` DOM is available."
       ),
+    use_undo_group: z
+      .boolean()
+      .default(true)
+      .describe(
+        "Wrap execution in `app.project.beginUndoGroup()`/`endUndoGroup()` (default true; set false for read-only inspections)."
+      ),
     timeout_ms: z
       .number()
       .int()
@@ -1590,12 +1772,13 @@ server.tool(
       .default(30000)
       .describe("Execution timeout in milliseconds (default 30000ms; increase for long renders/exports)."),
   },
-  async ({ code, action_name, enable_qe, timeout_ms }) => {
+  async ({ code, action_name, enable_qe, use_undo_group, timeout_ms }) => {
     try {
       const response = await sendExtendScript({
         code,
         actionName: action_name,
         enableQE: enable_qe,
+        useUndoGroup: use_undo_group,
         timeoutMs: timeout_ms,
       });
 
@@ -1612,6 +1795,32 @@ server.tool(
 
 async function main() {
   startWebSocketServer();
+
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    rejectQueuedAndInFlight("MCP server shutting down");
+    try {
+      if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+        activeSocket.close(1001, "MCP server shutting down");
+      }
+    } catch {
+      // Ignore socket close error on shutdown
+    }
+    try {
+      wssServer?.close();
+    } catch {
+      // Ignore wss close error
+    }
+    process.exit(0);
+  };
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.stdin.on("close", shutdown);
+  process.stdin.on("end", shutdown);
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
   log("MCP stdio transport connected and ready");
