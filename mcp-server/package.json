@@ -1,6 +1,6 @@
 {
   "name": "premiere-pro-mcp-server",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "MCP Server and WebSocket bridge for controlling Adobe Premiere Pro via CEP + ExtendScript/QE DOM.",
   "type": "module",
   "main": "index.js",
