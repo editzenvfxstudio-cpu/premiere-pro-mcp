@@ -1,6 +1,6 @@
 {
   "name": "premiere-pro-mcp-server",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "MCP Server and WebSocket bridge for controlling Adobe Premiere Pro via CEP + ExtendScript/QE DOM.",
   "type": "module",
   "main": "index.js",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node index.js",
-    "check": "node --check index.js && node --check lib/prproj-captions.js && node --check lib/wav-analyzer.js"
+    "check": "node --check index.js && node --check lib/prproj-captions.js && node --check lib/prproj-audit.js && node --check lib/wav-analyzer.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
