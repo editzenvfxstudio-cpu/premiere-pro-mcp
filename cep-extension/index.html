@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity Premiere Bridge</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="panel-root">
+    <header class="panel-header">
+      <div class="brand">
+        <span id="status-dot" class="status-dot disconnected" title="Disconnected"></span>
+        <div class="brand-text">
+          <h1>Antigravity Bridge</h1>
+          <span id="status-label" class="status-label">Disconnected</span>
+        </div>
+      </div>
+      <button id="btn-connect" class="btn btn-primary" type="button">Connect</button>
+    </header>
+
+    <section class="controls-bar">
+      <label class="port-group" for="port-input">
+        <span>WS Port</span>
+        <input id="port-input" type="number" min="1024" max="65535" value="8088" />
+      </label>
+
+      <label class="toggle-group" for="auto-reconnect">
+        <input id="auto-reconnect" type="checkbox" checked />
+        <span>Auto-Reconnect</span>
+      </label>
+
+      <button id="btn-clear" class="btn btn-ghost" type="button">Clear Log</button>
+    </section>
+
+    <section class="log-section">
+      <div class="log-header">
+        <span>Execution Log</span>
+        <span id="log-count" class="log-count">0 events</span>
+      </div>
+      <div id="log-list" class="log-list" role="log" aria-live="polite"></div>
+    </section>
+  </div>
+
+  <script src="js/CSInterface.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
