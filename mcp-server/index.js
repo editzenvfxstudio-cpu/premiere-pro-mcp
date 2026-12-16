@@ -1,11 +1,18 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { WebSocketServer, WebSocket } from "ws";
 import { z } from "zod";
+import { extractSequenceTextFromPrproj, formatTimecode } from "./lib/prproj-captions.js";
+import { analyzeWavFile } from "./lib/wav-analyzer.js";
 
 const WS_HOST = "127.0.0.1";
 const WS_PORT = Number.parseInt(process.env.PREMIERE_MCP_PORT || "8088", 10);
+const TICKS_PER_SECOND = 254016000000;
+const MAX_INLINE_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB safety cap for base64 MCP audio blocks
 
 /** @type {WebSocket | null} */
 let activeSocket = null;
@@ -169,9 +176,78 @@ function formatToolResult(data, isError = false) {
   };
 }
 
+/**
+ * Find Premiere Pro's built-in `.epr` audio preset dynamically across Windows and macOS.
+ */
+function findAudioPreset(appPath, format) {
+  const candidates = [
+    path.join(appPath, "MediaIO", "systempresets"),
+    path.join(path.dirname(appPath), "MediaIO", "systempresets"),
+    path.join(appPath, "Contents", "MediaIO", "systempresets"),
+    path.resolve(appPath, "..", "..", "MediaIO", "systempresets"),
+  ];
+
+  const presetsRoot = candidates.find((p) => fs.existsSync(p));
+  if (!presetsRoot) return null;
+
+  const preferred =
+    format === "mp3"
+      ? /^MP3 192kbps High Quality\.epr$/i
+      : /^Waveform Audio 48kHz 16-bit\.epr$/i;
+  const fallback = format === "mp3" ? /mp3.*\.epr$/i : /waveform.*\.epr$/i;
+
+  let fallbackMatch = null;
+  function walk(dir) {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const hit = walk(full);
+        if (hit) return hit;
+      } else if (entry.isFile()) {
+        if (preferred.test(entry.name)) return full;
+        if (!fallbackMatch && fallback.test(entry.name)) fallbackMatch = full;
+      }
+    }
+    return null;
+  }
+
+  return walk(presetsRoot) || fallbackMatch;
+}
+
+async function waitForFileNonEmpty(filePath, maxWaitMs = 2500) {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) {
+      const stat = fs.statSync(filePath);
+      if (stat.size > 0) return stat.size;
+    }
+    await new Promise((r) => setTimeout(r, 75));
+  }
+  return fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
+}
+
+function escapeExtendScriptString(str) {
+  return str.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+}
+
+function getMimeTypeFromPath(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".png") return "image/png";
+  if (ext === ".webp") return "image/webp";
+  return "image/jpeg";
+}
+
+function getPackagingSidecarPath(projectPath) {
+  if (projectPath && fs.existsSync(path.dirname(projectPath))) {
+    return path.join(path.dirname(projectPath), ".antigravity-youtube-context.json");
+  }
+  return path.join(os.tmpdir(), "premiere-pro-mcp-youtube-context.json");
+}
+
 const server = new McpServer({
   name: "premiere-pro-mcp",
-  version: "1.0.0",
+  version: "1.1.0",
 });
 
 server.tool(
@@ -355,6 +431,812 @@ server.tool(
         durationMs: response.durationMs,
         context: response.result,
       });
+    } catch (err) {
+      return formatToolResult({ ok: false, error: err.message }, true);
+    }
+  }
+);
+
+server.tool(
+  "capture_sequence_frames",
+  "Capture rendered Program Monitor frames from the active Premiere Pro sequence at specific timestamps or across a time range, returning both file paths and actual inline images so the AI can visually inspect framing, gameplay, expressions, captions, and hook quality.",
+  {
+    timestamps: z
+      .array(z.number().min(0))
+      .max(12)
+      .optional()
+      .describe("Explicit timestamps in seconds to capture (max 12 per call)."),
+    start_seconds: z
+      .number()
+      .min(0)
+      .optional()
+      .describe("Range start in seconds when `timestamps` is omitted (default 0)."),
+    end_seconds: z
+      .number()
+      .min(0)
+      .optional()
+      .describe("Range end in seconds when `timestamps` is omitted (default min(start + 30, seqEnd))."),
+    count: z
+      .number()
+      .int()
+      .min(1)
+      .max(12)
+      .default(6)
+      .describe("Number of evenly spaced frames across [start_seconds, end_seconds] (default 6, max 12)."),
+    format: z
+      .enum(["jpeg", "png"])
+      .default("jpeg")
+      .describe("Image format (`jpeg` is fast and compact for vision; `png` is lossless)."),
+    include_images: z
+      .boolean()
+      .default(true)
+      .describe("Include base64 MCP image content blocks directly in the tool response."),
+    save_dir: z
+      .string()
+      .optional()
+      .describe("Optional directory to save captured frames (defaults to OS temp folder)."),
+  },
+  async ({ timestamps, start_seconds, end_seconds, count, format, include_images, save_dir }) => {
+    try {
+      const outDir = save_dir || path.join(os.tmpdir(), "premiere-pro-mcp", "frames");
+      fs.mkdirSync(outDir, { recursive: true });
+
+      const batchId = crypto.randomUUID().slice(0, 8);
+      const ext = format === "png" ? "png" : "jpg";
+
+      const metaResp = await sendExtendScript({
+        code: [
+          "var seq = app.project ? app.project.activeSequence : null;",
+          "if (!seq) return { error: 'No active sequence open in Premiere Pro.' };",
+          "var TICKS = 254016000000;",
+          "return {",
+          "  name: seq.name,",
+          "  endSeconds: Number(seq.end) / TICKS,",
+          "  fps: seq.timebase ? Math.round((TICKS / Number(seq.timebase)) * 1000) / 1000 : 60",
+          "};",
+        ].join("\n"),
+        actionName: "Read Sequence Duration",
+        enableQE: false,
+        timeoutMs: 10000,
+      });
+
+      if (!metaResp.ok || metaResp.result?.error) {
+        return formatToolResult(metaResp.result || metaResp, true);
+      }
+
+      const seqEnd = Math.max(0, metaResp.result.endSeconds || 0);
+      const fps = metaResp.result.fps || 60;
+      const maxValidSec = Math.max(0, seqEnd - 1 / fps);
+
+      let targetTimes = [];
+      if (timestamps && timestamps.length > 0) {
+        targetTimes = timestamps.map((t) => Math.min(Math.max(0, t), maxValidSec));
+      } else {
+        const s = Math.min(Math.max(0, start_seconds ?? 0), maxValidSec);
+        const e = Math.min(
+          Math.max(s, end_seconds ?? Math.min(s + 30, maxValidSec)),
+          maxValidSec
+        );
+        if (count === 1 || Math.abs(e - s) < 0.001) {
+          targetTimes = [s];
+        } else {
+          for (let i = 0; i < count; i++) {
+            targetTimes.push(s + ((e - s) * i) / (count - 1));
+          }
+        }
+      }
+
+      const jobs = targetTimes.map((sec, idx) => {
+        const basePath = path.join(outDir, `frame_${batchId}_${idx}`);
+        return {
+          seconds: Math.round(sec * 1000) / 1000,
+          ticks: String(Math.round(sec * TICKS_PER_SECOND)),
+          basePath,
+          expectedFile: `${basePath}.${ext}`,
+        };
+      });
+
+      const captureScript = [
+        "var seq = app.project.activeSequence;",
+        "var qeSeq = qe.project.getActiveSequence();",
+        "var savedPos = seq.getPlayerPosition();",
+        "var jobs = " + JSON.stringify(jobs) + ";",
+        "var fmt = '" + format + "';",
+        "var results = [];",
+        "for (var i = 0; i < jobs.length; i++) {",
+        "  var job = jobs[i];",
+        "  seq.setPlayerPosition(job.ticks);",
+        "  var tc = qeSeq.CTI ? qeSeq.CTI.timecode : '';",
+        "  var ok = false;",
+        "  try {",
+        "    if (fmt === 'png') ok = qeSeq.exportFramePNG(tc, job.basePath);",
+        "    else ok = qeSeq.exportFrameJPEG(tc, job.basePath);",
+        "  } catch (e) {",
+        "    results.push({ seconds: job.seconds, timecode: tc, ok: false, error: String(e) });",
+        "    continue;",
+        "  }",
+        "  results.push({ seconds: job.seconds, timecode: tc, ok: Boolean(ok), expectedFile: job.expectedFile, basePath: job.basePath });",
+        "}",
+        "try { seq.setPlayerPosition(savedPos.ticks); } catch (_restoreErr) {}",
+        "return results;",
+      ].join("\n");
+
+      const capResp = await sendExtendScript({
+        code: captureScript,
+        actionName: `Capture ${jobs.length} Sequence Frame(s)`,
+        enableQE: true,
+        timeoutMs: 60000,
+      });
+
+      if (!capResp.ok) {
+        return formatToolResult(capResp, true);
+      }
+
+      const captured = [];
+      const contentBlocks = [];
+
+      for (const item of capResp.result || []) {
+        let actualFile = item.expectedFile;
+        let size = await waitForFileNonEmpty(actualFile, 2500);
+        if (size === 0 && fs.existsSync(item.basePath)) {
+          actualFile = item.basePath;
+          size = fs.statSync(actualFile).size;
+        }
+
+        const entry = {
+          seconds: item.seconds,
+          timecode: item.timecode || formatTimecode(item.seconds, fps),
+          filePath: size > 0 ? actualFile : null,
+          bytes: size,
+          ok: Boolean(item.ok && size > 0),
+          error: item.error || (size === 0 ? "Exported frame file was not created or empty." : null),
+        };
+        captured.push(entry);
+
+        if (include_images && entry.ok) {
+          const b64 = fs.readFileSync(actualFile).toString("base64");
+          contentBlocks.push({
+            type: "image",
+            data: b64,
+            mimeType: format === "png" ? "image/png" : "image/jpeg",
+          });
+        }
+      }
+
+      const summary = {
+        sequenceName: metaResp.result.name,
+        format,
+        frameCount: captured.length,
+        captured,
+      };
+
+      return {
+        content: [
+          { type: "text", text: JSON.stringify(summary, null, 2) },
+          ...contentBlocks,
+        ],
+      };
+    } catch (err) {
+      return formatToolResult({ ok: false, error: err.message }, true);
+    }
+  }
+);
+
+server.tool(
+  "extract_sequence_audio",
+  "Export a mixed audio slice (or full mix) from the active Premiere Pro sequence using Premiere's built-in WAV/MP3 presets, compute exact loudness/clipping/dead-air silence metrics in pure Node.js, and optionally return inline MCP audio.",
+  {
+    start_seconds: z
+      .number()
+      .min(0)
+      .default(0)
+      .describe("Start time in seconds (default 0)."),
+    end_seconds: z
+      .number()
+      .min(0)
+      .optional()
+      .describe("End time in seconds (defaults to min(start_seconds + 60, sequenceEnd))."),
+    format: z
+      .enum(["wav", "mp3"])
+      .default("wav")
+      .describe("Audio format (`wav` enables full Peak/RMS/Clipping/Dead-Air signal analysis; `mp3` is compact)."),
+    include_audio: z
+      .boolean()
+      .default(false)
+      .describe("If true and file size <= 10 MB, attach an MCP `audio` content block alongside the metrics."),
+    silence_threshold_db: z
+      .number()
+      .max(0)
+      .default(-45)
+      .describe("RMS dBFS threshold below which audio counts as silence/dead air (default -45 dBFS)."),
+    min_silence_seconds: z
+      .number()
+      .min(0.2)
+      .default(1.0)
+      .describe("Minimum consecutive silence duration in seconds to report as dead air (default 1.0s)."),
+    save_path: z
+      .string()
+      .optional()
+      .describe("Optional output path for the exported audio file."),
+  },
+  async ({
+    start_seconds,
+    end_seconds,
+    format,
+    include_audio,
+    silence_threshold_db,
+    min_silence_seconds,
+    save_path,
+  }) => {
+    try {
+      const infoResp = await sendExtendScript({
+        code: [
+          "var seq = app.project ? app.project.activeSequence : null;",
+          "if (!seq) return { error: 'No active sequence open in Premiere Pro.' };",
+          "var TICKS = 254016000000;",
+          "return {",
+          "  appPath: app.path,",
+          "  seqName: seq.name,",
+          "  endSeconds: Number(seq.end) / TICKS",
+          "};",
+        ].join("\n"),
+        actionName: "Inspect Audio Export Context",
+        enableQE: false,
+        timeoutMs: 10000,
+      });
+
+      if (!infoResp.ok || infoResp.result?.error) {
+        return formatToolResult(infoResp.result || infoResp, true);
+      }
+
+      const { appPath, seqName, endSeconds: seqEnd } = infoResp.result;
+      const presetPath = findAudioPreset(appPath, format);
+      if (!presetPath) {
+        return formatToolResult(
+          {
+            ok: false,
+            error: `Could not locate a built-in Premiere ${format.toUpperCase()} preset under "${appPath}".`,
+          },
+          true
+        );
+      }
+
+      const clampedStart = Math.min(Math.max(0, start_seconds), seqEnd);
+      const clampedEnd = Math.min(
+        Math.max(clampedStart + 0.1, end_seconds ?? Math.min(clampedStart + 60, seqEnd)),
+        seqEnd
+      );
+
+      const outDir = path.join(os.tmpdir(), "premiere-pro-mcp", "audio");
+      fs.mkdirSync(outDir, { recursive: true });
+      const outPath =
+        save_path || path.join(outDir, `audio_${crypto.randomUUID().slice(0, 8)}.${format}`);
+      if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+
+      const exportScript = [
+        "var seq = app.project.activeSequence;",
+        "var savedIn = seq.getInPoint();",
+        "var savedOut = seq.getOutPoint();",
+        "seq.setInPoint(" + clampedStart + ");",
+        "seq.setOutPoint(" + clampedEnd + ");",
+        'var res = seq.exportAsMediaDirect("' +
+          escapeExtendScriptString(outPath) +
+          '", "' +
+          escapeExtendScriptString(presetPath) +
+          '", app.encoder.ENCODE_IN_TO_OUT);',
+        "if (Number(savedIn) < 0) seq.setInPoint(-400000); else seq.setInPoint(Number(savedIn));",
+        "if (Number(savedOut) < 0) seq.setOutPoint(-400000); else seq.setOutPoint(Number(savedOut));",
+        "return { exportResult: res };",
+      ].join("\n");
+
+      const expResp = await sendExtendScript({
+        code: exportScript,
+        actionName: `Export ${format.toUpperCase()} Audio Slice`,
+        enableQE: false,
+        timeoutMs: 120000,
+      });
+
+      if (!expResp.ok) {
+        return formatToolResult(expResp, true);
+      }
+
+      const fileSize = await waitForFileNonEmpty(outPath, 3000);
+      if (fileSize === 0) {
+        return formatToolResult(
+          {
+            ok: false,
+            error: "Audio export completed without creating a non-empty file.",
+            exportResult: expResp.result?.exportResult,
+            outPath,
+          },
+          true
+        );
+      }
+
+      let analysis = null;
+      if (format === "wav") {
+        analysis = analyzeWavFile(outPath, {
+          offsetSeconds: clampedStart,
+          silenceThresholdDb: silence_threshold_db,
+          minSilenceSeconds: min_silence_seconds,
+          windowSeconds: 1.0,
+        });
+      }
+
+      const payload = {
+        sequenceName: seqName,
+        format,
+        presetUsed: path.basename(presetPath),
+        rangeSeconds: { start: clampedStart, end: clampedEnd, duration: Math.round((clampedEnd - clampedStart) * 1000) / 1000 },
+        filePath: outPath,
+        bytes: fileSize,
+        exportResult: expResp.result?.exportResult,
+        analysis,
+      };
+
+      const content = [{ type: "text", text: JSON.stringify(payload, null, 2) }];
+      if (include_audio) {
+        if (fileSize <= MAX_INLINE_AUDIO_BYTES) {
+          content.push({
+            type: "audio",
+            data: fs.readFileSync(outPath).toString("base64"),
+            mimeType: format === "wav" ? "audio/wav" : "audio/mpeg",
+          });
+        } else {
+          payload.inlineAudioSkipped = `File size (${fileSize} bytes) exceeds 10 MB inline cap; read directly from filePath.`;
+          content[0].text = JSON.stringify(payload, null, 2);
+        }
+      }
+
+      return { content };
+    } catch (err) {
+      return formatToolResult({ ok: false, error: err.message }, true);
+    }
+  }
+);
+
+server.tool(
+  "get_sequence_captions_and_text",
+  "Decode readable Essential Graphics `Source Text` strings, fonts, timecodes, and enabled/disabled state directly from the `.prproj` file (without triggering FCP XML Translation Report dialogs), plus sequence markers.",
+  {
+    sequence_id: z
+      .string()
+      .optional()
+      .describe("Target sequence GUID (defaults to the active sequence)."),
+    include_disabled: z
+      .boolean()
+      .default(true)
+      .describe("Include disabled/muted Graphic text clips (default true)."),
+    start_seconds: z
+      .number()
+      .min(0)
+      .optional()
+      .describe("Optional start filter in seconds."),
+    end_seconds: z
+      .number()
+      .min(0)
+      .optional()
+      .describe("Optional end filter in seconds."),
+    save_first: z
+      .boolean()
+      .default(false)
+      .describe("Set true to save the Premiere project before reading `.prproj` from disk so recent unsaved text edits are included."),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(3000)
+      .default(500)
+      .describe("Maximum number of decoded text items to return (default 500)."),
+  },
+  async ({ sequence_id, include_disabled, start_seconds, end_seconds, save_first, limit }) => {
+    try {
+      const ctxResp = await sendExtendScript({
+        code: [
+          "var proj = app.project;",
+          "if (!proj) return { error: 'No project open in Premiere Pro.' };",
+          "if (" + (save_first ? "true" : "false") + ") { try { proj.save(); } catch (_e) {} }",
+          "var targetSeq = proj.activeSequence;",
+          "var wantedId = " + (sequence_id ? JSON.stringify(sequence_id) : "null") + ";",
+          "if (wantedId && proj.sequences) {",
+          "  for (var s = 0; s < proj.sequences.numSequences; s++) {",
+          "    if (proj.sequences[s].sequenceID === wantedId) { targetSeq = proj.sequences[s]; break; }",
+          "  }",
+          "}",
+          "if (!targetSeq) return { error: 'Target sequence not found.' };",
+          "var TICKS = 254016000000;",
+          "var markers = [];",
+          "try {",
+          "  var m = targetSeq.markers.getFirstMarker();",
+          "  while (m) {",
+          "    markers.push({ name: m.name, comments: m.comments, startSeconds: m.start.seconds, endSeconds: m.end.seconds, type: m.type });",
+          "    m = targetSeq.markers.getNextMarker(m);",
+          "  }",
+          "} catch (_mErr) {}",
+          "return {",
+          "  projectPath: proj.path,",
+          "  sequenceName: targetSeq.name,",
+          "  sequenceId: targetSeq.sequenceID,",
+          "  fps: targetSeq.timebase ? Math.round((TICKS / Number(targetSeq.timebase)) * 1000) / 1000 : 60,",
+          "  markers: markers",
+          "};",
+        ].join("\n"),
+        actionName: "Read Sequence Text Metadata",
+        enableQE: false,
+        timeoutMs: 15000,
+      });
+
+      if (!ctxResp.ok || ctxResp.result?.error) {
+        return formatToolResult(ctxResp.result || ctxResp, true);
+      }
+
+      const { projectPath, sequenceName, sequenceId, fps, markers } = ctxResp.result;
+      if (!projectPath || !fs.existsSync(projectPath)) {
+        return formatToolResult(
+          {
+            ok: false,
+            error: `Project file "${projectPath}" could not be read from disk. Save the project first.`,
+          },
+          true
+        );
+      }
+
+      const extracted = extractSequenceTextFromPrproj({
+        prprojPath: projectPath,
+        sequenceId,
+        fps,
+        includeDisabled: include_disabled,
+        limit,
+        startSeconds: start_seconds ?? null,
+        endSeconds: end_seconds ?? null,
+      });
+
+      const enabledItems = extracted.items.filter((i) => i.enabled);
+      const disabledItems = extracted.items.filter((i) => !i.enabled);
+
+      return formatToolResult({
+        sequenceName,
+        sequenceId,
+        fps,
+        totalGraphicTextFound: extracted.totalFound,
+        returnedCount: extracted.items.length,
+        enabledCountInReturned: enabledItems.length,
+        disabledCountInReturned: disabledItems.length,
+        tracksScanned: extracted.tracksScanned,
+        markers,
+        items: extracted.items,
+      });
+    } catch (err) {
+      return formatToolResult({ ok: false, error: err.message }, true);
+    }
+  }
+);
+
+server.tool(
+  "analyze_youtube_retention",
+  "Run a YouTube Strategist pacing and retention audit on the active sequence (or target sequence_id): 0-30s hook breakdown, minute-by-minute cuts/min, dead zones, pattern-interrupt density, CTA placement, caption coverage, and BGM pacing.",
+  {
+    sequence_id: z
+      .string()
+      .optional()
+      .describe("Target sequence GUID (defaults to active sequence)."),
+    hook_seconds: z
+      .number()
+      .min(5)
+      .max(120)
+      .default(30)
+      .describe("Hook window duration in seconds (default 30s)."),
+    dead_zone_threshold_seconds: z
+      .number()
+      .min(3)
+      .max(60)
+      .default(8)
+      .describe("Minimum uncut/uninterrupted duration in seconds to flag as a retention dead zone (default 8s)."),
+  },
+  async ({ sequence_id, hook_seconds, dead_zone_threshold_seconds }) => {
+    const retentionScript = [
+      "var proj = app.project;",
+      "if (!proj) return { error: 'No project open in Premiere Pro.' };",
+      "var seq = proj.activeSequence;",
+      "var wantedId = " + (sequence_id ? JSON.stringify(sequence_id) : "null") + ";",
+      "if (wantedId && proj.sequences) {",
+      "  for (var s = 0; s < proj.sequences.numSequences; s++) {",
+      "    if (proj.sequences[s].sequenceID === wantedId) { seq = proj.sequences[s]; break; }",
+      "  }",
+      "}",
+      "if (!seq) return { error: 'Target sequence not found.' };",
+      "var TICKS = 254016000000;",
+      "var fps = seq.timebase ? Math.round((TICKS / Number(seq.timebase)) * 1000) / 1000 : 60;",
+      "var hookWindow = " + hook_seconds + ";",
+      "var deadThresh = " + dead_zone_threshold_seconds + ";",
+      "var seqEnd = Number(seq.end) / TICKS;",
+      "",
+      "function fmtTC(sec) {",
+      "  var m = Math.floor(sec / 60);",
+      "  var s = Math.floor(sec % 60);",
+      "  var f = Math.round((sec - Math.floor(sec)) * fps);",
+      "  if (f >= fps) { s += 1; f -= Math.round(fps); }",
+      "  if (s >= 60) { m += 1; s -= 60; }",
+      "  return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s + ':' + (f < 10 ? '0' : '') + f;",
+      "}",
+      "",
+      "var totalMinutes = Math.max(1, Math.ceil(seqEnd / 60));",
+      "var minuteBuckets = [];",
+      "for (var m = 0; m < totalMinutes; m++) {",
+      "  minuteBuckets.push({",
+      "    minute: m + 1,",
+      "    rangeTC: fmtTC(m * 60) + ' - ' + fmtTC(Math.min((m + 1) * 60, seqEnd)),",
+      "    v1Cuts: 0,",
+      "    upperVisualEvents: 0,",
+      "    captionClipsEnabled: 0,",
+      "    sfxEvents: 0,",
+      "    bgmClipsStarted: 0",
+      "  });",
+      "}",
+      "",
+      "var hookVisualCuts = 0;",
+      "var hookOverlayEvents = 0;",
+      "var hookCaptionClipsEnabled = 0;",
+      "var hookSfxCount = 0;",
+      "var firstBgmSec = null;",
+      "var ctaClips = [];",
+      "var interruptTimes = [0];",
+      "var bgmTrackIndices = [];",
+      "var sfxTrackIndices = [];",
+      "",
+      "function arrayContains(arr, val) {",
+      "  for (var idx = 0; idx < arr.length; idx++) { if (arr[idx] === val) return true; }",
+      "  return false;",
+      "}",
+      "",
+      "// Classify audio tracks heuristically by average clip duration and naming",
+      "for (var at = 0; at < seq.audioTracks.numTracks; at++) {",
+      "  var atr = seq.audioTracks[at];",
+      "  if (atr.isMuted() || atr.clips.numItems === 0) continue;",
+      "  var totalDur = 0;",
+      "  var enabledCount = 0;",
+      "  var hasMusicHint = false;",
+      "  for (var ai = 0; ai < atr.clips.numItems; ai++) {",
+      "    var ac = atr.clips[ai];",
+      "    if (ac.disabled) continue;",
+      "    enabledCount++;",
+      "    totalDur += (ac.end.seconds - ac.start.seconds);",
+      "    var ln = ac.name.toLowerCase();",
+      "    if (ln.indexOf('bgm') >= 0 || ln.indexOf('music') >= 0 || ln.indexOf('epidemic') >= 0 || ln.indexOf('es_') === 0) {",
+      "      hasMusicHint = true;",
+      "    }",
+      "  }",
+      "  if (enabledCount > 0) {",
+      "    var avgDur = totalDur / enabledCount;",
+      "    if (at >= 3 && avgDur < 6) sfxTrackIndices.push(at);",
+      "    else if (at >= 3 && avgDur >= 6 && (hasMusicHint || at >= 8)) bgmTrackIndices.push(at);",
+      "  }",
+      "}",
+      "",
+      "// Scan video tracks",
+      "var v1LongClips = [];",
+      "for (var vt = 0; vt < seq.videoTracks.numTracks; vt++) {",
+      "  var vtr = seq.videoTracks[vt];",
+      "  if (vtr.isMuted()) continue;",
+      "  for (var vi = 0; vi < vtr.clips.numItems; vi++) {",
+      "    var vc = vtr.clips[vi];",
+      "    var st = vc.start.seconds;",
+      "    var en = vc.end.seconds;",
+      "    var dur = en - st;",
+      "    var bIdx = Math.min(totalMinutes - 1, Math.max(0, Math.floor(st / 60)));",
+      "    var lowerName = vc.name.toLowerCase();",
+      "",
+      "    if (!vc.disabled && (lowerName.indexOf('subscribe') >= 0 || lowerName.indexOf('like') >= 0 || lowerName.indexOf('follow') >= 0 || lowerName.indexOf('bell') >= 0)) {",
+      "      ctaClips.push({ track: 'V' + (vt + 1), name: vc.name, startTC: fmtTC(st), endTC: fmtTC(en), startSeconds: Math.round(st * 100) / 100 });",
+      "    }",
+      "",
+      "    if (vc.disabled) continue;",
+      "    var hasTextComp = false;",
+      "    if (vc.components) {",
+      "      for (var c = 0; c < vc.components.numItems; c++) {",
+      "        if (vc.components[c].displayName === 'Text') { hasTextComp = true; break; }",
+      "      }",
+      "    }",
+      "",
+      "    if (vt === 0) {",
+      "      minuteBuckets[bIdx].v1Cuts += 1;",
+      "      if (st < hookWindow) hookVisualCuts += 1;",
+      "      interruptTimes.push(st);",
+      "      if (dur >= deadThresh) v1LongClips.push({ start: st, end: en, dur: dur });",
+      "    } else if (hasTextComp) {",
+      "      minuteBuckets[bIdx].captionClipsEnabled += 1;",
+      "      if (st < hookWindow) hookCaptionClipsEnabled += 1;",
+      "    } else {",
+      "      minuteBuckets[bIdx].upperVisualEvents += 1;",
+      "      if (st < hookWindow) hookOverlayEvents += 1;",
+      "      interruptTimes.push(st);",
+      "    }",
+      "  }",
+      "}",
+      "",
+      "// Scan SFX and BGM audio tracks",
+      "for (var si = 0; si < sfxTrackIndices.length; si++) {",
+      "  var str = seq.audioTracks[sfxTrackIndices[si]];",
+      "  for (var ci = 0; ci < str.clips.numItems; ci++) {",
+      "    var sc = str.clips[ci];",
+      "    if (sc.disabled) continue;",
+      "    var sst = sc.start.seconds;",
+      "    var sbIdx = Math.min(totalMinutes - 1, Math.max(0, Math.floor(sst / 60)));",
+      "    minuteBuckets[sbIdx].sfxEvents += 1;",
+      "    if (sst < hookWindow) hookSfxCount += 1;",
+      "    interruptTimes.push(sst);",
+      "    var sln = sc.name.toLowerCase();",
+      "    if (sln.indexOf('subscribe') >= 0 || sln.indexOf('like') >= 0) {",
+      "      ctaClips.push({ track: 'A' + (sfxTrackIndices[si] + 1), name: sc.name, startTC: fmtTC(sst), endTC: fmtTC(sc.end.seconds), startSeconds: Math.round(sst * 100) / 100 });",
+      "    }",
+      "  }",
+      "}",
+      "for (var bi = 0; bi < bgmTrackIndices.length; bi++) {",
+      "  var btr = seq.audioTracks[bgmTrackIndices[bi]];",
+      "  for (var ci = 0; ci < btr.clips.numItems; ci++) {",
+      "    var bc = btr.clips[ci];",
+      "    if (bc.disabled) continue;",
+      "    var bst = bc.start.seconds;",
+      "    if (firstBgmSec === null || bst < firstBgmSec) firstBgmSec = bst;",
+      "    var bbIdx = Math.min(totalMinutes - 1, Math.max(0, Math.floor(bst / 60)));",
+      "    minuteBuckets[bbIdx].bgmClipsStarted += 1;",
+      "  }",
+      "}",
+      "",
+      "// Compute true dead zones (gaps between ANY visual cut, overlay change, or SFX hit >= deadThresh)",
+      "interruptTimes.push(seqEnd);",
+      "interruptTimes.sort(function(a, b) { return a - b; });",
+      "var deadZones = [];",
+      "var longestStretchInHook = 0;",
+      "for (var i = 1; i < interruptTimes.length; i++) {",
+      "  var gap = interruptTimes[i] - interruptTimes[i - 1];",
+      "  if (interruptTimes[i - 1] < hookWindow && gap > longestStretchInHook) {",
+      "    longestStretchInHook = Math.round(Math.min(gap, hookWindow - interruptTimes[i - 1]) * 100) / 100;",
+      "  }",
+      "  if (gap >= deadThresh) {",
+      "    deadZones.push({",
+      "      startTC: fmtTC(interruptTimes[i - 1]),",
+      "      endTC: fmtTC(interruptTimes[i]),",
+      "      durationSeconds: Math.round(gap * 100) / 100",
+      "    });",
+      "  }",
+      "}",
+      "deadZones.sort(function(a, b) { return b.durationSeconds - a.durationSeconds; });",
+      "",
+      "return {",
+      "  sequenceName: seq.name,",
+      "  fps: fps,",
+      "  totalDurationSeconds: Math.round(seqEnd * 100) / 100,",
+      "  totalDurationTC: fmtTC(seqEnd),",
+      "  hookAudit: {",
+      "    windowSeconds: hookWindow,",
+      "    v1Cuts: hookVisualCuts,",
+      "    cutsPerMinuteInHook: Math.round((hookVisualCuts / (hookWindow / 60)) * 10) / 10,",
+      "    upperOverlayEvents: hookOverlayEvents,",
+      "    sfxHits: hookSfxCount,",
+      "    enabledCaptionClips: hookCaptionClipsEnabled,",
+      "    bgmStartsAtSeconds: firstBgmSec !== null ? Math.round(firstBgmSec * 100) / 100 : null,",
+      "    bgmStartsAtTC: firstBgmSec !== null ? fmtTC(firstBgmSec) : null,",
+      "    longestUninterruptedStretchSeconds: longestStretchInHook",
+      "  },",
+      "  deadZonesCount: deadZones.length,",
+      "  topDeadZones: deadZones.slice(0, 25),",
+      "  ctaClips: ctaClips,",
+      "  minuteByMinutePacing: minuteBuckets",
+      "};",
+    ].join("\n");
+
+    try {
+      const response = await sendExtendScript({
+        code: retentionScript,
+        actionName: "Analyze YouTube Retention & Pacing",
+        enableQE: false,
+        timeoutMs: 30000,
+      });
+
+      if (!response.ok || response.result?.error) {
+        return formatToolResult(response.result || response, true);
+      }
+
+      return formatToolResult(response.result);
+    } catch (err) {
+      return formatToolResult({ ok: false, error: err.message }, true);
+    }
+  }
+);
+
+server.tool(
+  "youtube_packaging_context",
+  "Get or set YouTube packaging metadata (video Title, Thumbnail image path, Target Audience, Video Goal, Strategist Notes) stored alongside the active Premiere Pro project. On `get`, automatically loads and returns the Thumbnail image as an inline MCP image for CTR-to-intro alignment review.",
+  {
+    action: z
+      .enum(["get", "set"])
+      .describe("`get` to read packaging context + thumbnail image; `set` to save/update fields."),
+    title: z.string().optional().describe("Video title or candidate title options."),
+    thumbnail_path: z.string().optional().describe("Absolute path to the thumbnail image (.png, .jpg, .webp)."),
+    target_audience: z.string().optional().describe("Target viewer persona / niche."),
+    video_goal: z.string().optional().describe("Target runtime, monetization/retention goal, or story promise."),
+    notes: z.string().optional().describe("Additional creator notes (past retention curves, sponsor timing, etc.)."),
+  },
+  async ({ action, title, thumbnail_path, target_audience, video_goal, notes }) => {
+    try {
+      let projectPath = null;
+      let projectName = null;
+      let activeSequenceName = null;
+      if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+        const resp = await sendExtendScript({
+          code: [
+            "var p = app.project;",
+            "return {",
+            "  projectName: p ? p.name : null,",
+            "  projectPath: p ? p.path : null,",
+            "  activeSequenceName: (p && p.activeSequence) ? p.activeSequence.name : null",
+            "};",
+          ].join("\n"),
+          actionName: "Read Packaging Context Path",
+          enableQE: false,
+          timeoutMs: 10000,
+        });
+        if (resp.ok && resp.result) {
+          projectPath = resp.result.projectPath;
+          projectName = resp.result.projectName;
+          activeSequenceName = resp.result.activeSequenceName;
+        }
+      }
+
+      const sidecarPath = getPackagingSidecarPath(projectPath);
+      let existing = {};
+      if (fs.existsSync(sidecarPath)) {
+        try {
+          existing = JSON.parse(fs.readFileSync(sidecarPath, "utf8"));
+        } catch {
+          existing = {};
+        }
+      }
+
+      if (action === "set") {
+        const updated = {
+          ...existing,
+          projectName: projectName || existing.projectName || null,
+          activeSequenceName: activeSequenceName || existing.activeSequenceName || null,
+          title: title !== undefined ? title : existing.title ?? null,
+          thumbnailPath: thumbnail_path !== undefined ? thumbnail_path : existing.thumbnailPath ?? null,
+          targetAudience: target_audience !== undefined ? target_audience : existing.targetAudience ?? null,
+          videoGoal: video_goal !== undefined ? video_goal : existing.videoGoal ?? null,
+          notes: notes !== undefined ? notes : existing.notes ?? null,
+          updatedAt: new Date().toISOString(),
+        };
+        fs.writeFileSync(sidecarPath, JSON.stringify(updated, null, 2), "utf8");
+        return formatToolResult({ saved: true, sidecarPath, context: updated });
+      }
+
+      const content = [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              exists: fs.existsSync(sidecarPath),
+              sidecarPath,
+              context: existing,
+            },
+            null,
+            2
+          ),
+        },
+      ];
+
+      if (existing.thumbnailPath && fs.existsSync(existing.thumbnailPath)) {
+        const stat = fs.statSync(existing.thumbnailPath);
+        if (stat.size > 0 && stat.size <= MAX_INLINE_AUDIO_BYTES) {
+          content.push({
+            type: "image",
+            data: fs.readFileSync(existing.thumbnailPath).toString("base64"),
+            mimeType: getMimeTypeFromPath(existing.thumbnailPath),
+          });
+        }
+      }
+
+      return { content };
     } catch (err) {
       return formatToolResult({ ok: false, error: err.message }, true);
     }
