@@ -155,6 +155,42 @@ body {
   background: #38383c;
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.activity-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.activity-bar.busy {
+  border-color: var(--accent-blue);
+  color: var(--text-primary);
+}
+
+.activity-bar.stalled {
+  border-color: var(--status-amber);
+  color: var(--status-amber);
+}
+
+.queue-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .log-section {
   display: flex;
   flex-direction: column;
