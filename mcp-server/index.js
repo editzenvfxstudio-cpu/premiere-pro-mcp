@@ -16,6 +16,7 @@ const WS_HEARTBEAT_INTERVAL_MS = 15000;
 const PROBE_TIMEOUT_MS = 2000;
 const TICKS_PER_SECOND = 254016000000;
 const MAX_INLINE_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB safety cap for base64 MCP audio blocks
+const MAX_INLINE_IMAGE_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MB raw (~10.7 MB base64) safety cap so stdio JSON-RPC frames never overflow
 
 /** @type {WebSocket | null} */
 let activeSocket = null;
@@ -739,6 +740,9 @@ server.tool(
 
       const captured = [];
       const contentBlocks = [];
+      let inlineBytesUsed = 0;
+      let inlineImagesIncluded = 0;
+      let inlineImagesSkipped = 0;
 
       for (const item of capResp.result || []) {
         let actualFile = item.expectedFile;
@@ -748,31 +752,49 @@ server.tool(
           size = fs.statSync(actualFile).size;
         }
 
+        const ok = Boolean(item.ok && size > 0);
+        let inlineIncluded = false;
+        let inlineSkippedReason = null;
+
+        if (include_images && ok) {
+          if (inlineBytesUsed + size <= MAX_INLINE_IMAGE_TOTAL_BYTES) {
+            const b64 = fs.readFileSync(actualFile).toString("base64");
+            contentBlocks.push({
+              type: "image",
+              data: b64,
+              mimeType: format === "png" ? "image/png" : "image/jpeg",
+            });
+            inlineBytesUsed += size;
+            inlineIncluded = true;
+            inlineImagesIncluded++;
+          } else {
+            inlineImagesSkipped++;
+            inlineSkippedReason = `Inline image budget (${Math.round(MAX_INLINE_IMAGE_TOTAL_BYTES / (1024 * 1024))} MB) exceeded; inspect filePath on disk or use fewer frames / jpeg format.`;
+          }
+        }
+
         const entry = {
           seconds: item.seconds,
           timecode: item.timecode || formatTimecode(item.seconds, fps),
           filePath: size > 0 ? actualFile : null,
           bytes: size,
-          isLikelyBlackFrame: Boolean(item.ok && size > 0 && size < 25000),
-          ok: Boolean(item.ok && size > 0),
+          isLikelyBlackFrame: Boolean(ok && size < 25000),
+          ok,
+          inlineIncluded,
+          ...(inlineSkippedReason ? { inlineSkippedReason } : {}),
           error: item.error || (size === 0 ? "Exported frame file was not created or empty." : null),
         };
         captured.push(entry);
-
-        if (include_images && entry.ok) {
-          const b64 = fs.readFileSync(actualFile).toString("base64");
-          contentBlocks.push({
-            type: "image",
-            data: b64,
-            mimeType: format === "png" ? "image/png" : "image/jpeg",
-          });
-        }
       }
 
       const summary = {
         sequenceName: metaResp.result.name,
         format,
         frameCount: captured.length,
+        inlineImagesIncluded,
+        inlineImagesSkipped,
+        inlineBytesUsed,
+        inlineBudgetBytes: MAX_INLINE_IMAGE_TOTAL_BYTES,
         captured,
       };
 
@@ -1468,7 +1490,7 @@ server.tool(
 
       if (existing.thumbnailPath && fs.existsSync(existing.thumbnailPath)) {
         const stat = fs.statSync(existing.thumbnailPath);
-        if (stat.size > 0 && stat.size <= MAX_INLINE_AUDIO_BYTES) {
+        if (stat.size > 0 && stat.size <= MAX_INLINE_IMAGE_TOTAL_BYTES) {
           content.push({
             type: "image",
             data: fs.readFileSync(existing.thumbnailPath).toString("base64"),
